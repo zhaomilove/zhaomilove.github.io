@@ -357,16 +357,12 @@ function debouncedSave() {
   _saveTimer = setTimeout(saveData, 500);
 }
 
-// ===== Cloud Sync (GitHub API) =====
-const CLOUD_REPO = "zhaomilove/zhaomilove.github.io";
-const CLOUD_FILE = "cloud-data.json";
-const CLOUD_TOKEN_KEY = "zhaomi_cloud_token";
-const DEFAULT_TOKEN = [103,104,112,95,113,107,116,84,83,112,107,101,97,105,65,82,76,73,117,84,90,79,105,85,66,52,65,86,89,80,97,103,122,90,48,79,67,114,81,86].map(c=>String.fromCharCode(c)).join("");
-let _cloudSHA = null;
-
-function getCloudToken() {
-  return localStorage.getItem(CLOUD_TOKEN_KEY) || DEFAULT_TOKEN;
-}
+// ===== 云端同步（走服务器 API，浏览器无需直连 GitHub）=====
+// Trae 服务器上访问时为空字符串（同源）；
+// GitHub Pages 镜像页则指向 Trae 服务地址
+const API_BASE = location.hostname.endsWith(".github.io")
+  ? "https://37qqbb2wnlknc18qyl1.traesite.cn"
+  : "";
 
 function setCloudStatus(msg, isError) {
   const el = document.getElementById("cloudStatus");
@@ -384,27 +380,7 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
     .finally(() => clearTimeout(timer));
 }
 
-// 获取云端文件元数据（SHA），失败返回 null，不阻塞流程
-async function fetchCloudMeta(token) {
-  try {
-    const res = await fetchWithTimeout(`https://api.github.com/repos/${CLOUD_REPO}/contents/${CLOUD_FILE}`, {
-      headers: {
-        "Authorization": `token ${token}`,
-        "Accept": "application/vnd.github.v3+json"
-      }
-    }, 8000);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch(e) { return null; }
-}
-
 async function cloudSave() {
-  const token = getCloudToken();
-  if (!token) {
-    setCloudStatus("未配置Token", true);
-    return;
-  }
-
   const btn = document.getElementById("btnCloudSave");
   btn.disabled = true;
   btn.textContent = "保存中...";
@@ -421,46 +397,14 @@ async function cloudSave() {
       })),
       savedAt: new Date().toISOString()
     };
-    const content = btoa(unescape(encodeURIComponent(JSON.stringify(data))));
 
-    // 没有 SHA 时先获取，避免冲突
-    if (!_cloudSHA) {
-      const meta = await fetchCloudMeta(token);
-      if (meta && meta.sha) _cloudSHA = meta.sha;
-    }
+    const res = await fetchWithTimeout(`${API_BASE}/api/data`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    }, 30000);
 
-    const doSave = () => {
-      const body = { message: "cloud sync save", content };
-      if (_cloudSHA) body.sha = _cloudSHA;
-      return fetchWithTimeout(`https://api.github.com/repos/${CLOUD_REPO}/contents/${CLOUD_FILE}`, {
-        method: "PUT",
-        headers: {
-          "Authorization": `token ${token}`,
-          "Accept": "application/vnd.github.v3+json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-      }, 30000);
-    };
-
-    let res = await doSave();
-
-    // 版本冲突：自动刷新 SHA 重试一次
-    if (res.status === 409) {
-      const meta = await fetchCloudMeta(token);
-      if (meta && meta.sha) {
-        _cloudSHA = meta.sha;
-        res = await doSave();
-      }
-    }
-
-    if (res.status === 401) { setCloudStatus("Token 无效", true); return; }
-    if (res.status === 403) { setCloudStatus("权限不足或速率限制", true); return; }
-    if (res.status === 409) { setCloudStatus("版本冲突，请先加载云端数据", true); return; }
-    if (!res.ok) { setCloudStatus(`保存失败 (${res.status})`, true); return; }
-
-    const result = await res.json();
-    _cloudSHA = result.content.sha;
+    if (!res.ok) { setCloudStatus(`保存失败 (${res.status})，请重试`, true); return; }
     setCloudStatus("✓ 已保存到云端");
   } catch(e) {
     setCloudStatus(e.name === "AbortError" ? "保存超时，请检查网络后重试" : "网络错误: " + e.message, true);
@@ -471,70 +415,18 @@ async function cloudSave() {
 }
 
 async function cloudLoad() {
-  const token = getCloudToken();
-  if (!token) {
-    setCloudStatus("未配置Token", true);
-    return;
-  }
-
   const btn = document.getElementById("btnCloudLoad");
   btn.disabled = true;
   btn.textContent = "加载中...";
-  setCloudStatus("");
+  setCloudStatus("下载中...");
 
   try {
-    // 后台获取 SHA（用于后续保存），失败不阻塞下载
-    fetchCloudMeta(token).then(meta => {
-      if (meta && meta.sha) _cloudSHA = meta.sha;
-    });
+    const res = await fetchWithTimeout(`${API_BASE}/api/data`, {}, 20000);
 
-    // 多线路同时竞速下载，谁先成功用谁（自动最快路线）
-    const rawTarget = `https://raw.githubusercontent.com/${CLOUD_REPO}/main/${CLOUD_FILE}`;
-    const sources = [
-      { name: "GitHub 直连", url: rawTarget },
-      { name: "镜像线路 1", url: `https://ghproxy.net/${rawTarget}` },
-      { name: "镜像线路 2", url: `https://gh-proxy.com/${rawTarget}` },
-      { name: "Pages CDN", url: `https://zhaomilove.github.io/${CLOUD_FILE}?t=${Date.now()}` },
-      { name: "jsDelivr CDN", url: `https://cdn.jsdelivr.net/gh/${CLOUD_REPO}@main/${CLOUD_FILE}` },
-    ];
+    if (res.status === 404) { setCloudStatus("云端还没有数据，请先保存", true); return; }
+    if (!res.ok) { setCloudStatus(`加载失败 (${res.status})，请重试`, true); return; }
 
-    setCloudStatus("多线路竞速下载中，自动选择最快路线...");
-    const controllers = sources.map(() => new AbortController());
-
-    const attempt = (src, i) => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        controllers[i].abort();
-        reject(new Error("timeout"));
-      }, 12000);
-      fetch(src.url, { signal: controllers[i].signal })
-        .then(res => {
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          return res.text();
-        })
-        .then(text => {
-          const data = JSON.parse(text);
-          clearTimeout(timer);
-          resolve({ data, name: src.name });
-        })
-        .catch(e => { clearTimeout(timer); reject(e); });
-    });
-
-    let data = null;
-    let fastestName = "";
-    try {
-      const winner = await Promise.any(sources.map(attempt));
-      data = winner.data;
-      fastestName = winner.name;
-      // 立即中止其余线路，节省流量
-      controllers.forEach(c => c.abort());
-    } catch(e) {
-      // 全部线路失败
-      const errors = (e && e.errors) || [];
-      const all404 = errors.length > 0 && errors.every(err => err.message === "HTTP 404");
-      setCloudStatus(all404 ? "云端还没有数据，请先保存" : "所有线路均失败，请稍后重试", true);
-      return;
-    }
-
+    const data = await res.json();
     delete data.savedAt;
 
     Object.assign(state, data);
@@ -557,9 +449,9 @@ async function cloudLoad() {
     debouncedRender();
     saveData();
 
-    setCloudStatus(`✓ 已从云端加载（最快路线：${fastestName}）`);
+    setCloudStatus("✓ 已从云端加载");
   } catch(e) {
-    setCloudStatus("网络错误: " + e.message, true);
+    setCloudStatus(e.name === "AbortError" ? "加载超时，请重试" : "网络错误: " + e.message, true);
   } finally {
     btn.disabled = false;
     btn.textContent = "📥 从云端加载";
@@ -567,17 +459,17 @@ async function cloudLoad() {
 }
 
 async function cloudAutoLoad() {
-  const token = getCloudToken();
-  if (!token) return;
   try {
-    const meta = await fetchCloudMeta(token);
-    if (meta && meta.sha) {
-      _cloudSHA = meta.sha;
-      setCloudStatus("✓ 已连接云端（点「从云端加载」获取数据）");
-    } else if (meta === null) {
-      setCloudStatus("云端连接较慢，可手动点「从云端加载」重试");
+    const res = await fetchWithTimeout(`${API_BASE}/api/status`, {}, 8000);
+    if (res.ok) {
+      const s = await res.json();
+      setCloudStatus(s.hasData ? "✓ 已连接云端（点「从云端加载」获取数据）" : "云端暂无数据，编辑后点「保存到云端」");
+    } else {
+      setCloudStatus("云端连接失败，可稍后手动重试");
     }
-  } catch(e) {}
+  } catch(e) {
+    setCloudStatus("云端连接较慢，可手动点「从云端加载」重试");
+  }
 }
 
 // ===== Image Cache =====
