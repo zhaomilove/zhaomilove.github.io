@@ -488,7 +488,7 @@ async function cloudLoad() {
       if (meta && meta.sha) _cloudSHA = meta.sha;
     });
 
-    // 多线路下载：直连 → 镜像代理 → Pages CDN → jsDelivr
+    // 多线路同时竞速下载，谁先成功用谁（自动最快路线）
     const rawTarget = `https://raw.githubusercontent.com/${CLOUD_REPO}/main/${CLOUD_FILE}`;
     const sources = [
       { name: "GitHub 直连", url: rawTarget },
@@ -498,26 +498,40 @@ async function cloudLoad() {
       { name: "jsDelivr CDN", url: `https://cdn.jsdelivr.net/gh/${CLOUD_REPO}@main/${CLOUD_FILE}` },
     ];
 
-    let data = null;
-    let notFoundCount = 0;
-    for (let i = 0; i < sources.length; i++) {
-      setCloudStatus(`下载中（线路 ${i + 1}/${sources.length}：${sources[i].name}）...`);
-      try {
-        const res = await fetchWithTimeout(sources[i].url, {}, 10000);
-        if (res.status === 404) { notFoundCount++; continue; }
-        if (!res.ok) continue;
-        const text = await res.text();
-        data = JSON.parse(text);
-        break;
-      } catch(e) { /* 超时或网络错误，尝试下一线路 */ }
-    }
+    setCloudStatus("多线路竞速下载中，自动选择最快路线...");
+    const controllers = sources.map(() => new AbortController());
 
-    if (!data) {
-      if (notFoundCount === sources.length) {
-        setCloudStatus("云端还没有数据，请先保存", true);
-      } else {
-        setCloudStatus("所有线路均失败，请稍后重试", true);
-      }
+    const attempt = (src, i) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        controllers[i].abort();
+        reject(new Error("timeout"));
+      }, 12000);
+      fetch(src.url, { signal: controllers[i].signal })
+        .then(res => {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.text();
+        })
+        .then(text => {
+          const data = JSON.parse(text);
+          clearTimeout(timer);
+          resolve({ data, name: src.name });
+        })
+        .catch(e => { clearTimeout(timer); reject(e); });
+    });
+
+    let data = null;
+    let fastestName = "";
+    try {
+      const winner = await Promise.any(sources.map(attempt));
+      data = winner.data;
+      fastestName = winner.name;
+      // 立即中止其余线路，节省流量
+      controllers.forEach(c => c.abort());
+    } catch(e) {
+      // 全部线路失败
+      const errors = (e && e.errors) || [];
+      const all404 = errors.length > 0 && errors.every(err => err.message === "HTTP 404");
+      setCloudStatus(all404 ? "云端还没有数据，请先保存" : "所有线路均失败，请稍后重试", true);
       return;
     }
 
@@ -543,7 +557,7 @@ async function cloudLoad() {
     debouncedRender();
     saveData();
 
-    setCloudStatus("✓ 已从云端加载");
+    setCloudStatus(`✓ 已从云端加载（最快路线：${fastestName}）`);
   } catch(e) {
     setCloudStatus("网络错误: " + e.message, true);
   } finally {
